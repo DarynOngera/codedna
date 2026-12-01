@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      provision_host:
+        description: Run one-time host provisioning (Node 22, Nginx, systemd)
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: deploy-codedna
@@ -112,18 +118,23 @@ jobs:
         run: |
           ssh codedna 'sudo mkdir -p /opt/codedna /var/www/codedna/releases && sudo chown -R $(id -un):$(id -gn) /opt/codedna && sudo chown $(id -un):$(id -gn) /var/www/codedna/releases'
 
-      - name: Ship repo for provisioning
+      - name: Ship source and one-time provisioner
         run: |
           rsync -az --delete -e ssh \
             --exclude .git --exclude node_modules --exclude server/node_modules \
             --exclude dist --exclude .astro --exclude server/.env \
             ./ codedna:/opt/codedna/repo/
 
-      - name: Provision server (nginx, node, certbot, cert)
+      - name: Provision host when explicitly requested
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.provision_host }}
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
         run: |
           ssh codedna "sudo DOMAIN='$DOMAIN' bash /opt/codedna/repo/scripts/provision-ec2.sh"
+
+      - name: Verify the host was provisioned separately
+        run: |
+          ssh codedna "test -f /etc/codedna/api.env && sudo test -f /etc/systemd/system/codedna-api.service && sudo nginx -t"
 
       - name: Deploy static release (atomic symlink)
         run: |
@@ -169,4 +180,3 @@ jobs:
         run: |
           ssh codedna "curl -fsS -o /dev/null -w 'home: %{http_code}\n' http://127.0.0.1/ || true"
           ssh codedna "curl -fsS -w 'api: %{http_code}\n' http://127.0.0.1/api/health || true"
-          ssh codedna "curl -fsS -o /dev/null 'http://127.0.0.1/api/contact' --data 'name=t&email=t@t.co&subject=s&message=0123456789&website=' -w 'contact-post: %{http_code}\n' || true"
