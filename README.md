@@ -15,15 +15,16 @@ Tailwind, plus one tiny Node API for the contact form.
 |---|---|
 | Frontend | Astro 7 (static output) · Tailwind CSS 4 · TypeScript · ~2 KB client JS |
 | Backend | Node 22 (native TS) · Express 5 · express-rate-limit · Resend |
-| Infra | One EC2 (Ubuntu 24.04) · Nginx · systemd · Let's Encrypt |
+| Infra | Shared EC2 (Ubuntu 22.04) · Nginx · systemd · Let's Encrypt |
 
 No database, no auth, no CMS, no Terraform, no containers. Contact submissions are
 emailed only; nothing is stored.
 
 ```
 Internet → Nginx (EC2 :80/:443)
-              ├── /       → Astro dist/ (static)
-              └── /api/   → 127.0.0.1:3000 (Node) → Resend → inbox
+              ├── c0dedna.com / → Astro dist/ (static)
+              ├── c0dedna.com /api/ → 127.0.0.1:3000 → Resend → inbox
+              └── KejaYaCapo hosts → 127.0.0.1:3001 (separate Express app)
 ```
 
 ## Repository layout
@@ -100,56 +101,48 @@ TRUST_PROXY           # 1 behind Nginx (the reverse proxy)
 
 ## Deployment
 
-One Ubuntu 24.04 EC2 (us-east-1). Security group: `80`/`443` from anywhere; `22`
-restricted to the GitHub Actions runner IP ranges (from https://api.github.com/meta).
-Node binds to loopback — it is never publicly reachable. TLS is Let's Encrypt
-(certbot, standalone on :80, renewed on a twice-daily systemd timer).
+The production host is the KejaYaCapo Ubuntu 22.04 EC2 instance in `us-east-1`.
+Nginx serves both sites; CODEDNA's API binds to `127.0.0.1:3000` and KejaYaCapo
+binds to `127.0.0.1:3001`. Only ports `80` and `443` should be public. Keep the
+existing Nginx global `map` and `limit_req_zone` definitions unique. Certbot uses
+the Nginx authenticator and the host's single `certbot.timer`; successful renewals
+reload Nginx through a deploy hook.
 
-Deployments run through the GitHub Actions workflow `.github/workflows/deploy.yml`
-(build + test on the runner, then atomic release to the box) — no local tooling.
+Deployments run through `.github/workflows/deploy.yml` (build and test on the
+runner, then deploy the static release and API). The host must be provisioned
+separately first; routine deployments do not run the root provisioning script.
 
 ### One-time setup
 
-1. **Spin up the EC2 instance** (Ubuntu 24.04, key pair `kyc`), open the security
-   group as above, and point DNS at it:
+1. **Prepare the shared host** after taking a snapshot and validating KejaYaCapo
+   on Node 22. Point the `SSH_HOST` Actions secret at the shared host, then run
+   the deploy workflow manually with `provision_host` checked. This installs the
+   Nginx vhost but defers certificate issuance. It does not stop Nginx or replace
+   an existing API env file. Routine pushes leave this option off.
+2. **Point CODEDNA DNS to the shared host** after the Nginx vhost is ready:
    ```
-   A  c0dedna.com  → <instance IP>
-   A  www.c0dedna.com → <instance IP>
+   A  c0dedna.com      → <shared host IP>
+   A  www.c0dedna.com  → <shared host IP>
    ```
-2. **Push the repo** (fresh credential, not the old token):
-   ```bash
-   cd <project>
-   gh auth login                       # new PAT or SSH key — rotate the leaked one
-   git init -b main && git add -A && git commit -m "Initial build — CI deploy ready"
-   git remote add origin https://github.com/DarynOngera/codedna.git
-   git push -u origin main
-   ```
-3. **Store secrets** in the GitHub repo (Settings → Secrets and variables → Actions):
-   ```
-   gh secret set SSH_HOST -R DarynOngera/codedna            # instance public IP
-   gh secret set SSH_USER -R DarynOngera/codedna            # ubuntu
-   gh secret set SSH_KEY -R DarynOngera/codedna             # contents of kyc.pem (or your key)
-   gh secret set DOMAIN -R DarynOngera/codedna              # c0dedna.com
-   gh secret set RESEND_API_KEY -R DarynOngera/codedna      # resend.com/api-keys
-   gh secret set CONTACT_TO_EMAIL -R DarynOngera/codedna    # delivery inbox
-   gh secret set CONTACT_FROM_EMAIL -R DarynOngera/codedna  # must be a verified Resend domain
-   ```
-   `CONTACT_FROM_EMAIL` must be a sending domain **verified in Resend** — add the
-   required DNS records in Resend and the registrar before the form will send.
-
-4. **Trigger a deploy**:
+3. After DNS reaches the new host, run `certbot certonly --nginx` for the
+   CODEDNA apex and `www` names. If Cloudflare proxies the records, set its
+   SSL/TLS mode to Full (strict) once the origin certificate is installed.
+4. Keep the existing GitHub Actions secrets. Update `SSH_HOST` to the shared
+   host only after cutover is approved; keep the SSH user/key and Resend secrets
+   unchanged.
+5. **Trigger a deploy after the host is provisioned**:
    ```bash
    gh workflow run deploy -R DarynOngera/codedna
    ```
 
-The workflow provisions idempotently (nginx, Node 22, `codedna` user, systemd units,
-certbot issue/renew), writes `/etc/codedna/api.env` from secrets, and atomically
-flips a `current` symlink over timestamped releases.
+The workflow writes `/etc/codedna/api.env` from GitHub secrets and atomically
+flips a `current` symlink over timestamped releases. It verifies host setup but
+does not install packages, change Node, or modify Nginx during normal deploys.
 
 ### Manual fallback
 
-`scripts/provision-ec2.sh` (root) then `scripts/deploy.sh ubuntu@<host>` still work
-from a machine with the repo checked out; the workflow is the primary path.
+Run `scripts/provision-ec2.sh` as root only for one-time host setup. Then
+`scripts/deploy.sh ubuntu@<host>` can deploy from a machine with the repo checked out.
 
 ## Security notes
 
@@ -159,7 +152,8 @@ from a machine with the repo checked out; the workflow is the primary path.
   time. **Rotate any exposed tokens** — the previous `git remote` embedded a personal
   access token; push with a fresh credential.
 - `npm audit` for prod deps runs in the CI build job.
-- Renewal cert hooks stop/start Nginx briefly around `certbot renew` (standalone on :80).
+- Renewal uses Nginx validation and a deploy hook that runs `nginx -t` before a
+  graceful reload. Do not add a second Certbot timer on the shared host.
 
 ## Extending
 
