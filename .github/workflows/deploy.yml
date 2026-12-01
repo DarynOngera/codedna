@@ -1,5 +1,4 @@
 name: deploy
-
 on:
   push:
     branches: [main]
@@ -10,82 +9,65 @@ on:
         type: boolean
         required: false
         default: false
-
 concurrency:
   group: deploy-codedna
   cancel-in-progress: true
-
 permissions:
   contents: read
-
 env:
   NODE_VERSION: "22"
-
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-
       - name: Install dependencies
         run: |
           npm ci
           npm --prefix server ci
-
       - name: Astro check
         run: npm run check
-
       - name: Server typecheck
         run: npm --prefix server run typecheck
-
       - name: Build site
         run: npm run build
-
       - name: Server tests
         working-directory: server
         run: NODE_ENV=test node --test
-
       - name: Audit production deps
         run: |
           npm audit --omit=dev
           npm --prefix server audit --omit=dev
-
       - name: Upload dist
         uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist
           retention-days: 1
-
       - name: Upload server
         uses: actions/upload-artifact@v4
         with:
           name: server
           path: server
           retention-days: 1
-
   deploy:
     needs: build-and-test
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist
-
       - uses: actions/download-artifact@v4
         with:
           name: server
           path: server
-
       - name: Configure SSH
         env:
           SSH_KEY: ${{ secrets.SSH_KEY }}
@@ -113,36 +95,30 @@ jobs:
             StrictHostKeyChecking accept-new
           EOF
           ssh -o BatchMode=yes -o ConnectTimeout=10 codedna 'true'
-
       - name: Prep remote directories
         run: |
           ssh codedna 'sudo mkdir -p /opt/codedna /var/www/codedna/releases && sudo chown -R $(id -un):$(id -gn) /opt/codedna && sudo chown $(id -un):$(id -gn) /var/www/codedna/releases'
-
       - name: Ship source and one-time provisioner
         run: |
           rsync -az --delete -e ssh \
             --exclude .git --exclude node_modules --exclude server/node_modules \
             --exclude dist --exclude .astro --exclude server/.env \
             ./ codedna:/opt/codedna/repo/
-
       - name: Provision host when explicitly requested
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.provision_host }}
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
         run: |
           ssh codedna "sudo DOMAIN='$DOMAIN' bash /opt/codedna/repo/scripts/provision-ec2.sh"
-
       - name: Verify the host was provisioned separately
         run: |
-          ssh codedna "test -f /etc/codedna/api.env && sudo test -f /etc/systemd/system/codedna-api.service && sudo nginx -t"
-
+          ssh codedna "sudo test -f /etc/codedna/api.env && sudo test -f /etc/systemd/system/codedna-api.service && sudo nginx -t"
       - name: Deploy static release (atomic symlink)
         run: |
           TS="$(date -u +%Y%m%d%H%M%S)"
           echo "RELEASE=$TS" >> "$GITHUB_ENV"
           rsync -az -e ssh ./dist/ "codedna:/var/www/codedna/releases/$TS/"
           ssh codedna "sudo ln -sfn /var/www/codedna/releases/$TS /var/www/codedna/current"
-
       - name: Deploy server code
         run: |
           ssh codedna 'sudo chown -R $(id -un):$(id -gn) /opt/codedna'
@@ -150,7 +126,6 @@ jobs:
             --exclude node_modules --exclude .env --exclude test \
             ./server/ codedna:/opt/codedna/server/
           ssh codedna "cd /opt/codedna/server && npm ci --omit=dev && sudo chown -R codedna:codedna /opt/codedna"
-
       - name: Write API env from secrets
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
@@ -169,13 +144,11 @@ jobs:
           ALLOWED_ORIGINS=https://$DOMAIN
           EOF
           ssh codedna "sudo chmod 600 /etc/codedna/api.env && sudo chown root:codedna /etc/codedna/api.env"
-
       - name: Restart services
         run: |
           ssh codedna "sudo systemctl restart codedna-api"
           ssh codedna "sudo nginx -t && sudo systemctl reload nginx" || \
             echo "Nginx not reloaded (cert/DNS not ready?). It will start on the next successful provision run."
-
       - name: Smoke test
         run: |
           ssh codedna "curl -fsS -o /dev/null -w 'home: %{http_code}\n' http://127.0.0.1/ || true"
